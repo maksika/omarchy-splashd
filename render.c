@@ -576,42 +576,79 @@ void renderer_destroy(Renderer *r) {
   free(r);
 }
 
+/* Where the scene's parts are on one output, in logical pixels */
+typedef struct {
+  double s, lw, lh;
+  double logo_x, logo_y, logo_w, logo_h;
+  double field_x, field_y, field_w, field_h;
+  /* layout switcher row, shown with more than one layout */
+  int label_px;
+  double label_w, row_x, row_y, row_w, row_h;
+  /* message line, centered on message_y */
+  int message_px;
+  double message_y;
+} Layout;
+
+static Layout scene_layout(Renderer *r, int width, int height, int scale, const SplashState *state) {
+  Layout L;
+  L.s = (double)scale;
+  L.lw = width / L.s;
+  L.lh = height / L.s;
+
+  L.logo_w = fmin(810.0, L.lw - 80.0);
+  if (L.logo_w < 81.0) L.logo_w = 81.0;
+  L.logo_h = L.logo_w * 19.0 / 81.0;
+  L.logo_x = (L.lw - L.logo_w) * 0.5;
+  L.logo_y = (L.lh - L.logo_h) * 0.5;
+
+  /* Password field coordinates (shared with the message) */
+  L.field_w = 286.0;
+  L.field_h = 48.0;
+  L.field_x = (L.lw - L.field_w) * 0.5;
+  L.field_y = L.logo_y + L.logo_h + 40.0;
+
+  L.label_px = (int)lround(16.0 * L.s);
+  L.label_w = state->layout_count > 1
+    ? measure_text_px(r, state->layout_labels[state->layout_index], L.label_px) / L.s
+    : 0.0;
+  L.row_w = L.label_w + 10.0 + 20.0;
+  L.row_h = 18.0;
+  L.row_x = L.lw - 32.0 - L.row_w;
+  L.row_y = L.lh - 32.0 - L.row_h;
+
+  L.message_px = (int)lround(16.0 * L.s);
+  L.message_y = L.field_y + L.field_h + 24.0 + 8.0;
+  return L;
+}
+
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
-                   int stride_px, int scale, const SplashState *state,
+                   int stride_px, int scale, const SplashState *state, const Box *clip,
                    bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect) {
   if (scale < 1) scale = 1;
+  Box all = { 0, 0, width, height };
+  if (!clip) clip = &all;
   Canvas cv = {
     .px = pixels,
     .w = width,
     .h = height,
     .stride = stride_px,
-    .clip_x0 = 0, .clip_y0 = 0, .clip_x1 = width, .clip_y1 = height,
+    .clip_x0 = clip->x0, .clip_y0 = clip->y0, .clip_x1 = clip->x1, .clip_y1 = clip->y1,
   };
 
   /* Clear to background */
   uint32_t bg_packed = pack_xrgb(state->colors.background);
-  for (int y = 0; y < height; y++) {
+  for (int y = clip->y0; y < clip->y1; y++) {
     uint32_t *row = pixels + y * stride_px;
-    for (int x = 0; x < width; x++) row[x] = bg_packed;
+    for (int x = clip->x0; x < clip->x1; x++) row[x] = bg_packed;
   }
 
-  double s = (double)scale;
-  double lw = width / s;
-  double lh = height / s;
+  Layout L = scene_layout(r, width, height, scale, state);
+  double s = L.s;
+  double lw = L.lw;
+  double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  double logo_w = fmin(810.0, lw - 80.0);
-  if (logo_w < 81.0) logo_w = 81.0;
-  double logo_h = logo_w * 19.0 / 81.0;
-  double logo_x = (lw - logo_w) * 0.5;
-  double logo_y = (lh - logo_h) * 0.5;
-  draw_logo(&cv, logo_x * s, logo_y * s, logo_w * s, logo_h * s, state->colors.accent);
-
-  /* Password field coordinates (shared with progress bar & message) */
-  double field_w = 286.0;
-  double field_h = 48.0;
-  double field_x = (lw - field_w) * 0.5;
-  double field_y = logo_y + logo_h + 40.0;
+  draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state->colors.accent);
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
   if (out_layout_rect) *out_layout_rect = (Rect){ 0, 0, 0, 0 };
@@ -683,17 +720,11 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
         }
       }
       const char *label = state->layout_labels[state->layout_index];
-      int font_px = (int)lround(16.0 * s);
-      double label_w = measure_text_px(r, label, font_px) / s;
       double kb_h = 14.0;
-      double kb_w = 20.0;
-      double row_w = label_w + 10.0 + kb_w;
-      double row_h = 18.0;
-      double rx = lw - 32.0 - row_w;
-      double ry = lh - 32.0 - row_h;
+      double rx = L.row_x, ry = L.row_y, row_w = L.row_w, row_h = L.row_h;
 
-      draw_text_px(r, &cv, label, font_px, rx * s, (ry + row_h * 0.5) * s, tint);
-      draw_keyboard(&cv, (rx + label_w + 10.0) * s, (ry + (row_h - kb_h) * 0.5) * s, kb_h * s, tint);
+      draw_text_px(r, &cv, label, L.label_px, rx * s, (ry + row_h * 0.5) * s, tint);
+      draw_keyboard(&cv, (rx + L.label_w + 10.0) * s, (ry + (row_h - kb_h) * 0.5) * s, kb_h * s, tint);
       if (out_layout_rect) {
         *out_layout_rect = (Rect){ rx - 8.0, ry - 8.0, row_w + 16.0, row_h + 16.0 };
       }
@@ -702,7 +733,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
 
   /* Boot hook message under field/logo */
   if (state->message[0]) {
-    int font_px = (int)lround(16.0 * s);
+    int font_px = L.message_px;
     double max_w = (lw - 80.0) * s;
     char buf[MAX_MESSAGE_BYTES];
     snprintf(buf, sizeof(buf), "%s", state->message);
@@ -723,7 +754,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
       }
     }
     double mx = (width - tw) * 0.5;
-    double my = (field_y + field_h + 24.0 + 8.0) * s;
+    double my = L.message_y * s;
     draw_text_px(r, &cv, buf, font_px, mx, my, state->colors.foreground);
   }
 
@@ -731,6 +762,94 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   if (draw_cursor && state->pointer_visible && state->phase == PHASE_PASSWORD) {
     draw_cursor_arrow(&cv, state->pointer_x * s, state->pointer_y * s, scale);
   }
+}
+
+/* A logical rectangle in device pixels, grown by what anti-aliasing reaches */
+static Box device_box(const Layout *L, int width, int height, double x, double y, double w, double h) {
+  Box b = {
+    (int)floor(x * L->s) - 2, (int)floor(y * L->s) - 2,
+    (int)ceil((x + w) * L->s) + 2, (int)ceil((y + h) * L->s) + 2,
+  };
+  if (b.x0 < 0) b.x0 = 0;
+  if (b.y0 < 0) b.y0 = 0;
+  if (b.x1 > width) b.x1 = width;
+  if (b.y1 > height) b.y1 = height;
+  return b;
+}
+
+/* The lock, the field and what's in it */
+static Box field_box(const Layout *L, int width, int height) {
+  double lock_w = L->field_h * 0.8 * 84.0 / 96.0;
+  double x = L->field_x - 15.0 - lock_w;
+  return device_box(L, width, height, x, L->field_y, L->field_x + L->field_w - x, L->field_h);
+}
+
+static Box row_box(const Layout *L, int width, int height) {
+  return device_box(L, width, height, L->row_x - 8.0, L->row_y - 8.0, L->row_w + 16.0, L->row_h + 16.0);
+}
+
+/* The whole width: a message is centered and ellipsized to fit */
+static Box message_box(const Layout *L, int width, int height) {
+  Box b = device_box(L, width, height, 0, L->message_y - 16.0, L->lw, 32.0);
+  b.x0 = 0;
+  b.x1 = width;
+  return b;
+}
+
+/* The arrow (draw_cursor_arrow), its outline and its anti-aliasing */
+static Box cursor_box(const Layout *L, int width, int height, const SplashState *state) {
+  return device_box(L, width, height, state->pointer_x - 4.0, state->pointer_y - 4.0, 12.2 + 8.0, 19.5 + 8.0);
+}
+
+static bool cursor_shown(const SplashState *state, bool draw_cursor) {
+  return draw_cursor && state->pointer_visible && state->phase == PHASE_PASSWORD;
+}
+
+int renderer_damage(Renderer *r, int width, int height, int scale, bool draw_cursor,
+                    const SplashState *before, const SplashState *after, Box out[RENDERER_MAX_DAMAGE]) {
+  if (scale < 1) scale = 1;
+  int n = 0;
+
+  if (memcmp(&before->colors, &after->colors, sizeof(after->colors)) != 0) {
+    out[n++] = (Box){ 0, 0, width, height };
+    return n;
+  }
+
+  Layout Lb = scene_layout(r, width, height, scale, before);
+  Layout La = scene_layout(r, width, height, scale, after);
+  bool field_before = before->phase == PHASE_PASSWORD;
+  bool field_after = after->phase == PHASE_PASSWORD;
+
+  if (field_before != field_after ||
+      (field_after && (before->password_failed != after->password_failed ||
+                       before->password_revealed != after->password_revealed ||
+                       before->password_serial != after->password_serial))) {
+    out[n++] = field_box(&La, width, height);
+  }
+
+  /* The layout switcher, which changes with the layout and while it flashes */
+  bool row_before = field_before && before->layout_count > 1;
+  bool row_after = field_after && after->layout_count > 1;
+  if ((row_before || row_after) &&
+      (row_before != row_after || before->layout_index != after->layout_index ||
+       before->layout_flash_start_ms != 0 || after->layout_flash_start_ms != 0)) {
+    if (row_before) out[n++] = row_box(&Lb, width, height);
+    if (row_after) out[n++] = row_box(&La, width, height);
+  }
+
+  if (strcmp(before->message, after->message) != 0) {
+    out[n++] = message_box(&La, width, height);
+  }
+
+  bool cursor_before = cursor_shown(before, draw_cursor);
+  bool cursor_after = cursor_shown(after, draw_cursor);
+  if (cursor_before != cursor_after ||
+      (cursor_after && (before->pointer_x != after->pointer_x || before->pointer_y != after->pointer_y))) {
+    if (cursor_before) out[n++] = cursor_box(&Lb, width, height, before);
+    if (cursor_after) out[n++] = cursor_box(&La, width, height, after);
+  }
+
+  return n;
 }
 
 bool renderer_write_ppm(const char *path, const uint32_t *pixels, int width, int height) {

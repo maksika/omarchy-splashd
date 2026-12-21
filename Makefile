@@ -1,26 +1,36 @@
 CC ?= gcc
+CXX ?= g++
 PKG_CONFIG ?= pkg-config
 PREFIX ?= /usr
 LIBDIR ?= $(PREFIX)/lib/omarchy-splash
 
-DEPS := libdrm freetype2 libinput xkbcommon libudev
+DEPS := aquamarine hyprutils pixman-1 libdrm freetype2 libinput xkbcommon
 CFLAGS ?= -O2 -Wall -Wextra -std=gnu11
-override CFLAGS += -D_GNU_SOURCE $(shell $(PKG_CONFIG) --cflags $(DEPS))
+CXXFLAGS ?= -O2 -Wall -Wextra
+override CFLAGS += -D_GNU_SOURCE $(shell $(PKG_CONFIG) --cflags freetype2)
+# the standard aquamarine's headers need, even when a packager sets CXXFLAGS
+override CXXFLAGS += -std=c++23 -D_GNU_SOURCE $(shell $(PKG_CONFIG) --cflags $(DEPS))
 LDLIBS := $(shell $(PKG_CONFIG) --libs $(DEPS)) -lm
 
-SRCS := main.c render.c drm.c input.c
-HDRS := splash.h
+OBJS := main.o display.o input.o render.o
+HDRS := splash.h display.hpp input.hpp
 TARGET := omarchy-splashd
 
 .PHONY: all clean install
 
 all: $(TARGET)
 
-$(TARGET): $(SRCS) $(HDRS)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $(SRCS) $(LDFLAGS) $(LDLIBS)
+$(TARGET): $(OBJS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(OBJS) $(LDLIBS)
+
+%.o: %.c $(HDRS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
+
+%.o: %.cpp $(HDRS)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) -c -o $@ $<
 
 install: $(TARGET)
 	install -Dm755 $(TARGET) "$(DESTDIR)$(LIBDIR)/$(TARGET)"
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(OBJS)

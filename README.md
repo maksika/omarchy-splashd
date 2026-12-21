@@ -2,8 +2,8 @@
 
 Native DRM/KMS boot splash and LUKS unlock prompt daemon for Omarchy.
 
-Renders the themed boot screen, centered five-band Omarchy wordmark, and password unlock prompt directly into dumb DRM framebuffers with FreeType2, `libinput`, and `libxkbcommon`—without needing Sway, Wayland, Qt, Mesa, or seatd in the initramfs.
+Renders the themed boot screen, centered five-band Omarchy wordmark, and password unlock prompt on the CPU with FreeType2. Displays, modesets, and input go through aquamarine, the backend Hyprland uses, which scans the frames out of dumb buffers—without needing Sway, Wayland, Qt, a Mesa driver, or seatd in the initramfs.
 
-Supports multi-GPU outputs, HiDPI scaling, keyboard layout switching, password reveal toggle, relative and absolute pointer/touch input, live DRM hot-swap when a native GPU replaces `simpledrm`, and flicker-free `DRM_IOCTL_MODE_CLOSEFB` graphical handoff into Hyprland.
+Supports multi-GPU outputs, HiDPI scaling, keyboard layout switching, password reveal toggle, relative and absolute pointer/touch input, live DRM hot-swap when a native GPU replaces `simpledrm`, and flicker-free `DRM_IOCTL_MODE_CLOSEFB` graphical handoff into Hyprland. The first frame shows before input devices open, and redraws cover only what changed.
 
-Build with `make` (needs `libdrm`, `freetype2`, `libinput`, `libxkbcommon`, `libudev`, `pkgconf`, and a C compiler) and install with `make install` (installs to `/usr/lib/omarchy-splash/omarchy-splashd`).
+Build with `make` and install with `make install` (installs to `/usr/lib/omarchy-splash/omarchy-splashd`). It needs a C compiler, a C++23 compiler, `pkgconf`, `libdrm`, `freetype2`, `libinput`, `libxkbcommon`, `pixman`, `hyprutils`, and Omarchy's `aquamarine` (0.16.0-2.3 or later), which carries the boot splash's additions: `SBackendOptionsV2` with dumb buffers and deferred input, `CBackend::handoff()`, `CBackend::startInput()`, and explicit GPU selection on hot-add.
