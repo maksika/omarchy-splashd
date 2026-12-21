@@ -1,0 +1,14 @@
+scene=terminal
+paper=030201
+ink=FFB457
+hot=FFE3AD
+dim=BE7322
+speed=120
+power=294:12
+streak=196:10
+chatter=1175:5
+ready=587:16
+key=880:4
+rejected=220:25
+accepted=784:20
+handoff=1175:12

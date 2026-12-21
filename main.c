@@ -1,4 +1,5 @@
 #include "splash.h"
+#include "beeper.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -29,6 +30,7 @@ uint64_t now_ms(void) {
 
 typedef struct {
   SplashState ui;
+  Beeper beeper;
   DrmState drm;
   Renderer *renderer;
   InputState *input;
@@ -46,12 +48,14 @@ typedef struct {
   char request_cmd[1024];
 
   pid_t unlock_pid;
+  uint64_t next_frame;
   bool dirty;
   bool running;
   bool dismissed;
   bool init_failed;
   bool ready_written;
   bool last_presented_revealed;
+  bool needs_cover;
 } App;
 
 static void write_file_atomic(const char *path, const char *content) {
@@ -201,6 +205,7 @@ static void submit_password(App *app) {
   int pipefd[2];
   if (pipe2(pipefd, O_CLOEXEC) != 0) {
     explicit_bzero(pw, sizeof(pw));
+    app->ui.typed = true;
     app->ui.password_failed = true;
     app->ui.phase = PHASE_PASSWORD;
     app->dirty = true;
@@ -212,6 +217,7 @@ static void submit_password(App *app) {
     close(pipefd[0]);
     close(pipefd[1]);
     explicit_bzero(pw, sizeof(pw));
+    app->ui.typed = true;
     app->ui.password_failed = true;
     app->ui.phase = PHASE_PASSWORD;
     app->dirty = true;
@@ -232,6 +238,9 @@ static void submit_password(App *app) {
 
   app->submitted_id = app->request_id;
   app->unlock_pid = pid;
+  app->ui.unlocking = true;
+  app->ui.typed = true;
+  app->ui.changed = now_ms();
   clear_password(app);
   app->ui.password_failed = false;
   set_revealed(app, false, false);
@@ -253,6 +262,7 @@ static void submit_password(App *app) {
   }
   close(pipefd[1]);
   explicit_bzero(pw, sizeof(pw));
+  beeper_stop_cue(&app->beeper);
 }
 
 static void read_request_file(App *app) {
@@ -282,6 +292,7 @@ static void read_request_file(App *app) {
     app->dirty = true;
   } else {
     app->ui.phase = PHASE_PASSWORD;
+    if (!app->ui.password_failed) app->beeper.pending = READY;
     app->dirty = true;
   }
 }
@@ -293,6 +304,9 @@ static void read_unlocked_file(App *app) {
   if (id <= 0 || id != app->request_id || id == app->unlocked_id) return;
 
   app->unlocked_id = id;
+  app->beeper.pending = ACCEPTED;
+  app->ui.unlocking = false;
+  app->ui.changed = now_ms();
   if (app->unlock_pid > 0) return;
 
   app->submitted_id = id;
@@ -334,14 +348,28 @@ static void cb_append(void *ctx, const char *utf8) {
   }
   app->ui.password[app->ui.password_len] = '\0';
   if (changed) {
+    app->ui.typed = true;
+    if (app->beeper.pending == CHATTER) app->beeper.pending = CUE_COUNT;
+#ifdef SPLASH_KEY_CLICKS
+    /* Opt-in at build time only. Never let an ESP credential request it. */
+    if (app->beeper.fd >= 0) app->beeper.pending = KEY_TICK;
+#endif
     app->ui.password_failed = false;
     touch_reveal_timer(app);
     app->dirty = true;
   }
 }
 
+static void interrupt_intro(App *app) {
+  if (app->ui.theme.enabled && app->ui.phase == PHASE_PASSWORD) {
+    app->ui.typed = true;
+    app->dirty = true;
+  }
+}
+
 static void cb_remove_last(void *ctx) {
   App *app = ctx;
+  interrupt_intro(app);
   if (app->ui.phase != PHASE_PASSWORD) return;
   hide_pointer(app);
   if (app->ui.password_len > 0) {
@@ -356,6 +384,7 @@ static void cb_remove_last(void *ctx) {
 
 static void cb_clear(void *ctx) {
   App *app = ctx;
+  interrupt_intro(app);
   if (app->ui.phase != PHASE_PASSWORD) return;
   hide_pointer(app);
   if (app->ui.password_len > 0) {
@@ -378,11 +407,13 @@ static void cb_dismiss(void *ctx) {
 
 static void cb_toggle_reveal(void *ctx) {
   App *app = ctx;
+  interrupt_intro(app);
   set_revealed(app, !app->ui.password_revealed, false);
 }
 
 static void cb_hold_reveal(void *ctx, bool down) {
   App *app = ctx;
+  interrupt_intro(app);
   if (down) {
     set_revealed(app, true, true);
   } else if (app->ui.password_reveal_held) {
@@ -392,6 +423,7 @@ static void cb_hold_reveal(void *ctx, bool down) {
 
 static void cb_next_layout(void *ctx) {
   App *app = ctx;
+  interrupt_intro(app);
   if (app->ui.layout_count <= 1) return;
   app->ui.layout_index = (app->ui.layout_index + 1) % app->ui.layout_count;
   app->ui.layout_flash_start_ms = now_ms();
@@ -491,6 +523,25 @@ static void cb_power_button(void *ctx) {
   }
 }
 
+/* answer publishes directly to the client's FIFO, independently of this
+ * process. Service pending completion, external unlock and stop events
+ * before sampling another sweep, even if they arrived during dispatch. */
+static bool result_pending(const App *app) {
+  if (!app->ui.theme.enabled || !app->unlock_pid) return false;
+  struct pollfd events[] = {
+    { .fd = app->sig_fd, .events = POLLIN },
+    { .fd = app->inotify_fd, .events = POLLIN },
+  };
+  return poll(events, 2, 0) > 0;
+}
+
+static void disable_theme(App *app) {
+  beeper_stop(&app->beeper);
+  app->ui.theme.enabled = false;
+  app->next_frame = 0;
+  app->dirty = true;
+}
+
 static bool step_animations(App *app, uint64_t now) {
   bool animating = false;
   app->ui.now_ms = now;
@@ -512,6 +563,17 @@ static bool step_animations(App *app, uint64_t now) {
     hide_pointer(app);
   }
 
+  app->ui.animation_only = false;
+  if (app->ui.theme.enabled && (app->dirty || (app->next_frame && now >= app->next_frame))) {
+    app->ui.animation_only = !app->dirty;
+    if (!app->ready_written) app->ui.started = now;
+    if (app->dirty) app->ui.activity = now;
+    CueId cue;
+    app->next_frame = scene_update(&app->ui, &cue);
+    if (app->beeper.fd >= 0 && !app->beeper.cue && app->beeper.pending == CUE_COUNT)
+      app->beeper.pending = cue;
+    app->dirty = true;
+  }
   return animating;
 }
 
@@ -573,7 +635,7 @@ static int run_preview(int argc, char **argv) {
   uint32_t *buf = calloc((size_t)w * (size_t)h, sizeof(uint32_t));
   if (!r || !buf) return 1;
 
-  renderer_draw(r, buf, w, h, w, scale, &ui, true, NULL, NULL);
+  renderer_draw(r, buf, w, h, w, scale, &ui, NULL, true, NULL, NULL);
   bool ok = renderer_write_ppm(out_path, buf, w, h);
   free(buf);
   renderer_destroy(r);
@@ -585,6 +647,12 @@ static void handle_udev_events(App *app) {
   struct udev_device *dev;
   while ((dev = udev_monitor_receive_device(app->udev_mon)) != NULL) {
     const char *action = udev_device_get_action(dev);
+    const char *subsystem = udev_device_get_subsystem(dev);
+    if (subsystem && !strcmp(subsystem, "input")) {
+      if (action && !strcmp(action, "add")) beeper_probe(&app->beeper);
+      udev_device_unref(dev);
+      continue;
+    }
     dev_t devnum = udev_device_get_devnum(dev);
     const char *devnode = udev_device_get_devnode(dev);
     if (action && strcmp(action, "remove") == 0) {
@@ -648,15 +716,45 @@ static void cleanup_app(App *app, bool restore_vt) {
   }
 }
 
+static void load_scene(App *app) {
+  if (getenv("OMARCHY_SPLASH_PLAIN") || !renderer_has_font(app->renderer)) return;
+  char cred[4096];
+  int fd = open(SPLASH_RUN_DIR "/colors", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return;
+  ssize_t n = read(fd, cred, sizeof(cred));
+  close(fd);
+  bool sound;
+  char name[33];
+  if (n <= 0 || !theme_selected(cred, n, name, &sound)) return;
+  /* Arm recovery before parsing any theme data. */
+  fd = open(SPLASH_RUN_DIR "/themed", O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0) return;
+  close(fd);
+  if (!theme_load(&app->ui.theme, name, true)) return;
+  app->beeper.enabled = sound;
+  app->beeper.pending = POWER;
+  app->ui.seed = (unsigned)now_ms() * 2654435761u;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 4 && !strcmp(argv[1], "--render-preview") && !strcmp(argv[2], "--validate-theme")) {
+    Theme theme;
+    return theme_load(&theme, argv[3], true) ? 0 : 1;
+  }
   if (argc >= 2 && strcmp(argv[1], "--render-preview") == 0) {
     return run_preview(argc, argv);
   }
 
+  if (argc == 2 && !strcmp(argv[1], "--silence")) {
+    beeper_silence();
+    return 0;
+  }
+  if (argc != 1) return 1;
   signal(SIGPIPE, SIG_IGN);
 
   App app;
   memset(&app, 0, sizeof(app));
+  app.beeper.fd = -1;
   app.inotify_fd = -1;
   app.sig_fd = -1;
   app.run_dirfd = -1;
@@ -717,11 +815,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  load_scene(&app);
+
   /* Watch DRM udev remove events so late KMS unbinding simpledrm wakes us even while idle */
   app.udev = udev_new();
   if (app.udev) {
     app.udev_mon = udev_monitor_new_from_netlink(app.udev, "udev");
     if (app.udev_mon) {
+      if (app.beeper.enabled)
+        udev_monitor_filter_add_match_subsystem_devtype(app.udev_mon, "input", NULL);
       if (udev_monitor_filter_add_match_subsystem_devtype(app.udev_mon, "drm", NULL) >= 0 &&
           udev_monitor_enable_receiving(app.udev_mon) >= 0) {
         app.udev_fd = udev_monitor_get_fd(app.udev_mon);
@@ -777,9 +879,17 @@ int main(int argc, char **argv) {
 
   while (app.running) {
     uint64_t now = now_ms();
-    bool animating = step_animations(&app, now);
+    bool pending = result_pending(&app);
+    bool animating = !pending && step_animations(&app, now);
 
-    if (app.dirty) {
+    if (!pending && app.dirty) {
+      /* Cut a sounding note before a potentially slow modeset. Do not
+       * discard a newly requested cue, which starts after presentation. */
+      if (app.beeper.cue && !app.ui.animation_only) {
+        CueId next = app.beeper.pending;
+        beeper_stop_cue(&app.beeper);
+        app.beeper.pending = next;
+      }
       app.ui.now_ms = now;
       bool presented = drm_present(&app.drm, app.renderer, &app.ui);
       if (!presented) {
@@ -793,7 +903,14 @@ int main(int argc, char **argv) {
         }
       }
       app.dirty = false;
+      bool themed_frame = app.ui.theme.enabled;
+      if (app.ui.theme.enabled && (app.drm.slow_frame || renderer_failed(app.renderer))) {
+        /* A slow renderer must not turn into recurring input lag. */
+        disable_theme(&app);
+      }
       if (presented) {
+        app.needs_cover = themed_frame &&
+          (app.ui.scene.stage != COVER || app.ui.message[0]);
         app.last_presented_revealed = (app.ui.phase == PHASE_PASSWORD && app.ui.password_revealed);
       }
       if (presented && !app.ready_written) {
@@ -802,14 +919,22 @@ int main(int argc, char **argv) {
         write_file_atomic(SPLASH_RUN_DIR "/splashd.pid", pidbuf);
         write_file_atomic(SPLASH_RUN_DIR "/ready", "1\n");
         app.ready_written = true;
+        beeper_start(&app.beeper);
       }
     }
 
+    if (app.beeper.enabled) {
+      now = now_ms();
+      beeper_tick(&app.beeper, &app.ui.theme, now);
+    }
     int timeout_ms = -1;
     if (animating) {
       timeout_ms = 16; /* ~60 fps while layout switch flash animates */
     }
-    uint64_t next_deadline = 0;
+    if (app.dirty) timeout_ms = 0;
+    uint64_t next_deadline = app.next_frame;
+    uint64_t tone_end = app.beeper.deadline;
+    if (tone_end && (!next_deadline || tone_end < next_deadline)) next_deadline = tone_end;
     uint64_t rep = input_next_repeat_ms(app.input);
     if (rep > 0 && (next_deadline == 0 || rep < next_deadline)) next_deadline = rep;
     if (app.ui.reveal_deadline_ms > 0 && (next_deadline == 0 || app.ui.reveal_deadline_ms < next_deadline)) {
@@ -845,7 +970,18 @@ int main(int argc, char **argv) {
       pfds[nfds++] = (struct pollfd){ .fd = app.udev_fd, .events = POLLIN };
     }
 
-    int prc = poll(pfds, (nfds_t)nfds, timeout_ms);
+    /* Stage at most one hidden buffer per idle turn, after checking
+     * every fd. Never wait for it on submit or defer a tone deadline. */
+    DrmOutput *idle = !pending && !app.dirty && app.ready_written &&
+                      !app.beeper.cue && timeout_ms != 0
+                      ? drm_idle_output(&app.drm, &app.ui) : NULL;
+    int prc = poll(pfds, (nfds_t)nfds, idle || pending ? 0 : timeout_ms);
+    if (prc == 0 && idle) {
+      uint64_t start = now_ms();
+      drm_prepare_wait(idle,app.renderer,&app.ui);
+      if (now_ms()-start > 50 || renderer_failed(app.renderer)) disable_theme(&app);
+      continue;
+    }
     if (prc < 0) {
       if (errno == EINTR) continue;
       break;
@@ -860,8 +996,12 @@ int main(int argc, char **argv) {
           int wstatus = 0;
           pid_t wpid;
           while ((wpid = waitpid(-1, &wstatus, WNOHANG)) > 0) {
+            if (wpid != app.unlock_pid && app.beeper.enabled && app.beeper.fd < 0)
+              beeper_probe(&app.beeper);
             if (wpid == app.unlock_pid) {
               app.unlock_pid = 0;
+              if (app.ui.unlocking) app.ui.changed = now_ms();
+              app.ui.unlocking = false;
               int code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : 1;
               char ans[64];
               bool helper_started = read_file_small(SPLASH_RUN_DIR "/answering", ans, sizeof(ans)) &&
@@ -874,8 +1014,10 @@ int main(int argc, char **argv) {
                 write_file_atomic(SPLASH_RUN_DIR "/dismissed", "1\n");
                 app.running = false;
               } else if ((code == 0 || app.unlocked_id == app.request_id) && app.request_id == app.submitted_id) {
+                if (app.unlocked_id != app.request_id) app.beeper.pending = ACCEPTED;
                 app.dirty = true;
               } else {
+                app.beeper.pending = code ? REJECTED : READY;
                 app.ui.password_failed = (code != 0);
                 app.ui.phase = PHASE_PASSWORD;
                 app.dirty = true;
@@ -885,6 +1027,8 @@ int main(int argc, char **argv) {
         }
       }
     }
+
+    if (!app.running) break;
 
     if (idx_udev >= 0 && (pfds[idx_udev].revents & POLLIN)) {
       handle_udev_events(&app);
@@ -899,6 +1043,16 @@ int main(int argc, char **argv) {
         read_request_file(&app);
         read_unlocked_file(&app);
         read_message_file(&app);
+        if (app.ui.theme.enabled && app.run_dirfd >= 0 &&
+            !faccessat(app.run_dirfd, "omarchy-splash/quiet", F_OK, 0)) {
+          beeper_stop(&app.beeper);
+          if (app.ui.phase != PHASE_PASSWORD && app.ui.scene.stage != COVER) {
+            app.ui.changed = 0;
+            app.ui.phase = PHASE_PROGRESS;
+            app.ui.unlocking = false;
+            app.dirty = true;
+          }
+        }
       }
     }
 
@@ -909,6 +1063,7 @@ int main(int argc, char **argv) {
     input_handle_repeat(app.input, now_ms(), app.ui.phase == PHASE_PASSWORD, app.ui.layout_count);
   }
 
+  beeper_stop(&app.beeper);
   clear_password(&app);
 
   /* Keep console in graphics mode if omarchy-splash-hold is adopting the display.
@@ -918,6 +1073,14 @@ int main(int argc, char **argv) {
     : (access(SPLASH_ADOPT_PATH, F_OK) == 0);
   bool restore_vt = app.dismissed || app.drm.device_lost || app.init_failed ||
                     !app.ready_written || !adopting || app.last_presented_revealed;
+  if (!restore_vt && app.needs_cover) {
+    /* Stop can interrupt any scene. Skip to the cover, never finish a cue. */
+    app.ui.phase = PHASE_PROGRESS;
+    app.ui.scene.stage = COVER;
+    app.ui.unlocking = app.ui.animation_only = false;
+    app.ui.message[0] = 0;
+    if (!drm_present(&app.drm, app.renderer, &app.ui)) restore_vt = true;
+  }
   if (!restore_vt) {
     /* Fast graphical handoff: release active FB via CLOSEFB, drop DRM master,
      * signal omarchy-splash-stop via pre-opened /run dirfd (survives switch_root),

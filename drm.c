@@ -579,16 +579,83 @@ static void remove_card_by_index(DrmState *drm, int card_idx) {
   }
 }
 
+/* While the user is typing, the other buffer can hold the first sweep.
+ * Never stage input, nor touch a buffer that may still be scanning out. */
+static bool masked_entry(const SplashState *s) {
+  return s->theme.enabled && s->phase == PHASE_PASSWORD && s->scene.stage == ASK &&
+         s->typed && !s->password_revealed && !s->password_failed &&
+         !s->pointer_visible && !s->message[0] && !s->layout_flash_start_ms;
+}
+
+DrmOutput *drm_idle_output(DrmState *drm, const SplashState *state) {
+  if (!masked_entry(state)) return NULL;
+  for (int i = 0; i < drm->output_count; i++) {
+    DrmOutput *out = &drm->outputs[i];
+    if (out->mode_set && out->masked_entry && !out->wait_prepared &&
+        out->bufs[out->front].frame.terminal) return out;
+  }
+  return NULL;
+}
+
+void drm_prepare_wait(DrmOutput *out, Renderer *r, const SplashState *state) {
+  SplashState preview = {
+    .theme = state->theme, .seed = state->seed, .phase = PHASE_PROGRESS,
+    .unlocking = true, .scene.stage = WAIT,
+  };
+  int next = out->front ^ 1;
+  renderer_draw(r, out->bufs[next].map, out->mode_w, out->mode_h,
+                out->bufs[next].pitch / 4, out->scale, &preview,
+                &out->bufs[next].frame, false, NULL, NULL);
+  out->wait_prepared = out->bufs[next].frame.terminal;
+}
+
 bool drm_present(DrmState *drm, Renderer *r, const SplashState *state) {
   bool any_ok = false;
+  uint64_t render_ms = 0;
   for (int i = 0; i < drm->output_count; ) {
+    uint64_t start = state->theme.enabled ? now_ms() : 0;
     DrmOutput *out = &drm->outputs[i];
+    /* Masked edits can update the same field in place. Any transition
+     * involving cleartext still takes the ordinary double-buffered path. */
+    bool entry = masked_entry(state);
+    bool edit = entry && out->masked_entry && out->mode_set &&
+                out->bufs[out->front].frame.terminal;
+    /* Pure animation patches the front buffer. Never modeset just
+     * to advance it, and never change the active hit targets. */
+    if (state->animation_only || edit) {
+      int front = out->front, s = out->scale;
+      Frame *frame = &out->bufs[front].frame;
+      if (out->mode_set && frame->terminal) {
+        frame->patch = edit && !state->animation_only;
+        renderer_draw(r, out->bufs[front].map, out->mode_w, out->mode_h,
+                      out->bufs[front].pitch / 4, s, state, &out->bufs[front].frame,
+                      i == 0, NULL, NULL);
+        drmModeClip clip = {frame->left, frame->top, frame->right, frame->bottom};
+        render_ms += now_ms() - start;
+        drmModeDirtyFB(out->fd, out->bufs[front].fb_id, &clip, 1);
+      }
+      any_ok |= out->mode_set;
+      i++;
+      continue;
+    }
     int next = out->front ^ 1;
     int stride_px = (int)(out->bufs[next].pitch / 4);
 
-    renderer_draw(r, out->bufs[next].map, (int)out->mode_w, (int)out->mode_h,
-                  stride_px, out->scale, state, i == 0,
-                  &out->eye_rect, &out->layout_rect);
+    bool prepared = out->wait_prepared && state->theme.enabled &&
+                    state->phase == PHASE_PROGRESS && state->unlocking &&
+                    state->scene.stage == WAIT && !state->scene.sleep && !state->message[0];
+    out->wait_prepared = false;
+    if (prepared && !state->scene.ms) {
+      out->eye_rect = out->layout_rect = (Rect){0};
+    } else {
+      /* If the clock advanced during dispatch, patch the moving beam
+       * in the staged frame rather than sampling a stale animation. */
+      out->bufs[next].frame.patch = prepared;
+      renderer_draw(r, out->bufs[next].map, (int)out->mode_w, (int)out->mode_h,
+                    stride_px, out->scale, state, &out->bufs[next].frame, i == 0,
+                    &out->eye_rect, &out->layout_rect);
+    }
+    if (state->theme.enabled) render_ms += now_ms() - start;
 
     drmModeModeInfo mode;
     memcpy(&mode, out->mode_storage, sizeof(mode));
@@ -620,11 +687,13 @@ bool drm_present(DrmState *drm, Renderer *r, const SplashState *state) {
     drmModeClip clip = { 0, 0, (unsigned short)out->mode_w, (unsigned short)out->mode_h };
     drmModeDirtyFB(out->fd, out->bufs[next].fb_id, &clip, 1);
 
+    out->masked_entry = entry;
     out->front = next;
     out->mode_set = true;
     any_ok = true;
     i++;
   }
+  drm->slow_frame = render_ms > 50;
   return any_ok;
 }
 

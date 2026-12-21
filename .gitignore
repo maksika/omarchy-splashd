@@ -1,2 +1,9 @@
 omarchy-splashd
 *.o
+/preview
+/preview-out/
+/test-runner
+/bake
+/baked.inc
+/baked.inc.tmp
+/latency

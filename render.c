@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -35,7 +36,8 @@ static const char *const LOGO_GRID[19] = {
 struct Renderer {
   FT_Library ft;
   FT_Face face;
-  bool has_font;
+  bool has_font, failed;
+  struct Terminal *terminal;
 };
 
 static inline double clampd(double v, double lo, double hi) {
@@ -558,6 +560,50 @@ static void draw_text_px(Renderer *r, Canvas *cv, const char *text, int px_size,
   }
 }
 
+static void clear_area(Canvas *cv, int x, int y, int w, int h, Color bg) {
+  uint32_t rgb = pack_xrgb(bg);
+  int right = x+w, bottom = y+h;
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  if (right > cv->w) right = cv->w;
+  if (bottom > cv->h) bottom = cv->h;
+  for (; y < bottom; y++) {
+    uint32_t *row = cv->px + y*cv->stride;
+    for (int i = x; i < right; i++) row[i] = rgb;
+  }
+}
+
+static void message(Renderer *r, Canvas *cv, const SplashState *state,
+                    int font_px, double my, Color fg) {
+  double max_w = cv->w - 5.0*font_px;
+  char buf[MAX_MESSAGE_BYTES];
+  snprintf(buf, sizeof(buf), "%s", state->message);
+  double tw = measure_text_px(r, buf, font_px);
+  if (tw > max_w && max_w > 40.0) {
+    size_t len = strlen(buf);
+    while (len > 3) {
+      len--;
+      while (len > 0 && ((unsigned char)buf[len] & 0xc0) == 0x80) len--;
+      buf[len] = '\0';
+      char tmp[MAX_MESSAGE_BYTES];
+      snprintf(tmp, sizeof(tmp), "%s...", buf);
+      if (measure_text_px(r, tmp, font_px) <= max_w) {
+        snprintf(buf, sizeof(buf), "%s", tmp);
+        tw = measure_text_px(r, buf, font_px);
+        break;
+      }
+    }
+  }
+  double mx = (cv->w - tw) * 0.5;
+  draw_text_px(r,cv,buf,font_px,mx,my,fg);
+}
+
+bool renderer_failed(const Renderer *r) {
+  return r->failed;
+}
+
+#include "scene.inc"
+
 Renderer *renderer_create(const char *font_path) {
   Renderer *r = calloc(1, sizeof(*r));
   if (!r) return NULL;
@@ -569,16 +615,21 @@ Renderer *renderer_create(const char *font_path) {
   return r;
 }
 
+bool renderer_has_font(const Renderer *r) {
+  return r && r->has_font;
+}
+
 void renderer_destroy(Renderer *r) {
   if (!r) return;
   if (r->has_font) FT_Done_Face(r->face);
   if (r->ft) FT_Done_FreeType(r->ft);
+  if (r->terminal) munmap(r->terminal,sizeof(Terminal));
   free(r);
 }
 
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
                    int stride_px, int scale, const SplashState *state,
-                   bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect) {
+                   Frame *previous, bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect) {
   if (scale < 1) scale = 1;
   Canvas cv = {
     .px = pixels,
@@ -588,9 +639,24 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
     .clip_x0 = 0, .clip_y0 = 0, .clip_x1 = width, .clip_y1 = height,
   };
 
+  bool themed = state->theme.enabled && state->scene.stage != COVER && r->has_font &&
+                width >= 800 && height >= 480 && !r->failed;
+  bool wipe = themed && state->theme.kind == TERMINAL && state->scene.stage == WIPE && !state->message[0];
+  if (themed && (state->theme.kind != TERMINAL || state->scene.stage != WIPE) &&
+      terminal(r,&cv,state,scale,previous,draw_cursor,out_eye_rect,out_layout_rect)) return;
+  if (wipe && state->animation_only && previous && previous->terminal &&
+      previous->scene.stage == WIPE && previous->scene.ms <= state->scene.ms) {
+    /* On scanout only the moving boundary and newly exposed logo change. */
+    int halo = ceil(64*fmin(width/(double)TW,height/(double)TH));
+    cv.clip_y0 = height - (int)(state->scene.ms*height/350) - halo;
+    if (cv.clip_y0 < 0) cv.clip_y0 = 0;
+    cv.clip_y1 = height - (int)(previous->scene.ms*height/350);
+  }
+  if (previous) *previous = (Frame){.right = width, .bottom = height};
+
   /* Clear to background */
   uint32_t bg_packed = pack_xrgb(state->colors.background);
-  for (int y = 0; y < height; y++) {
+  for (int y = cv.clip_y0; y < cv.clip_y1; y++) {
     uint32_t *row = pixels + y * stride_px;
     for (int x = 0; x < width; x++) row[x] = bg_packed;
   }
@@ -700,32 +766,9 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
     }
   }
 
-  /* Boot hook message under field/logo */
-  if (state->message[0]) {
-    int font_px = (int)lround(16.0 * s);
-    double max_w = (lw - 80.0) * s;
-    char buf[MAX_MESSAGE_BYTES];
-    snprintf(buf, sizeof(buf), "%s", state->message);
-    double tw = measure_text_px(r, buf, font_px);
-    if (tw > max_w && max_w > 40.0) {
-      size_t len = strlen(buf);
-      while (len > 3) {
-        len--;
-        while (len > 0 && ((unsigned char)buf[len] & 0xc0) == 0x80) len--;
-        buf[len] = '\0';
-        char tmp[MAX_MESSAGE_BYTES];
-        snprintf(tmp, sizeof(tmp), "%s...", buf);
-        if (measure_text_px(r, tmp, font_px) <= max_w) {
-          snprintf(buf, sizeof(buf), "%s", tmp);
-          tw = measure_text_px(r, buf, font_px);
-          break;
-        }
-      }
-    }
-    double mx = (width - tw) * 0.5;
-    double my = (field_y + field_h + 24.0 + 8.0) * s;
-    draw_text_px(r, &cv, buf, font_px, mx, my, state->colors.foreground);
-  }
+  if (state->message[0])
+    message(r,&cv,state,(int)lround(16.0*s),(field_y+field_h+32.0)*s,state->colors.foreground);
+  if (wipe) terminal(r,&cv,state,scale,previous,draw_cursor,out_eye_rect,out_layout_rect);
 
   /* Pointer cursor */
   if (draw_cursor && state->pointer_visible && state->phase == PHASE_PASSWORD) {

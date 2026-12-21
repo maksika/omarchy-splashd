@@ -39,7 +39,46 @@ typedef struct {
   double x, y, w, h;
 } Rect;
 
+typedef enum {
+  POWER, STREAK, CHATTER, READY, KEY_TICK, REJECTED, ACCEPTED, HANDOFF, CUE_COUNT
+} CueId;
+
 typedef struct {
+  unsigned hz, ms;
+} Note;
+
+typedef struct {
+  Note notes[6];
+  unsigned count;
+} Cue;
+
+typedef enum { TERMINAL, WARROOM, CIPHER, LOGIC } SceneKind;
+
+typedef struct {
+  SceneKind kind;
+  Cue cues[CUE_COUNT];
+  bool enabled;
+  Color paper, ink, hot, dim;
+  unsigned speed;
+} Theme;
+
+bool theme_parse(Theme *out, const char *data, size_t size);
+bool theme_load(Theme *out, const char *name, bool installed);
+bool theme_selected(const char *data, size_t n, char name[33], bool *sound);
+
+typedef enum { WAKE, PURGE, MATRIX, HOLD, ERASE, ASK, WAIT, FLASH, WIPE, COVER, PRINT } Stage;
+typedef struct {
+  Stage stage;
+  unsigned ms;
+  bool blink, sleep;
+} Scene;
+
+typedef struct {
+  Theme theme;
+  Scene scene;
+  unsigned seed;
+  uint64_t started, activity, changed;
+  bool typed, unlocking, animation_only;
   SplashPhase phase;
   SplashColors colors;
 
@@ -81,11 +120,23 @@ void splash_colors_load(SplashColors *c, const char *path);
 
 /* Renderer */
 typedef struct Renderer Renderer;
+typedef struct {
+  bool terminal;
+  Scene scene;
+  int left, top, right, bottom;
+  bool patch; /* Retain the current contents even on a non-timer update. */
+} Frame;
+
+/* Absolute deadline, or zero when the picture can stand indefinitely. */
+uint64_t scene_update(SplashState *ui, CueId *cue);
+bool renderer_failed(const Renderer *r);
+
 Renderer *renderer_create(const char *font_path);
+bool renderer_has_font(const Renderer *r);
 void renderer_destroy(Renderer *r);
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
                    int stride_px, int scale, const SplashState *state,
-                   bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect);
+                   Frame *previous, bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect);
 bool renderer_write_ppm(const char *path, const uint32_t *pixels, int width, int height);
 
 /* DRM multi-GPU output manager */
@@ -103,6 +154,7 @@ typedef struct DrmOutput {
   /* Opaque mode blob stored in drm.c */
   uint8_t mode_storage[128];
   struct {
+    Frame frame;
     uint32_t fb_id;
     uint32_t handle;
     uint32_t pitch;
@@ -110,7 +162,7 @@ typedef struct DrmOutput {
     uint32_t *map;
   } bufs[2];
   int front;
-  bool mode_set;
+  bool mode_set, wait_prepared, masked_entry;
   Rect eye_rect;
   Rect layout_rect;
 } DrmOutput;
@@ -127,10 +179,12 @@ typedef struct DrmState {
   int saved_kd_mode;
   long saved_kb_mode;
   bool vt_taken;
-  bool device_lost;
+  bool device_lost, slow_frame;
 } DrmState;
 
 bool drm_init(DrmState *drm, const char *devices_colon_list, int forced_scale);
+DrmOutput *drm_idle_output(DrmState *drm, const SplashState *state);
+void drm_prepare_wait(DrmOutput *out, Renderer *r, const SplashState *state);
 bool drm_present(DrmState *drm, Renderer *r, const SplashState *state);
 bool drm_owns_card(const DrmState *drm, dev_t devnum, const char *devnode);
 bool drm_remove_card(DrmState *drm, dev_t devnum, const char *devnode);
