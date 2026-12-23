@@ -22,6 +22,10 @@
 
 #define REVEAL_TIMEOUT_MS 15000
 #define POINTER_HIDE_MS 3000
+#define ROLL_FADE_MS 300
+/* On the way to the desktop, which waits for it */
+#define ROLL_SETTLE_MS 100
+#define ROLL_SETTLE_LIMIT_MS 250
 
 static constexpr char ADOPT_FILE[] = "omarchy-splash-hold/adopt";
 
@@ -155,6 +159,13 @@ class App final : public InputHandler {
   bool init_failed = false;
   bool device_lost = false;
   bool ready_written = false;
+
+  /* The wordmark's rolling bars: when they started (0 at rest), and its last fade */
+  uint64_t roll_start_ms = 0;
+  uint64_t roll_fade_start_ms = 0;
+  int roll_fade_ms = 0;
+  int roll_fade_from = 0;
+  int roll_target = 0;
 
   /* The state the displays' damage was last worked out from, without the password */
   SplashState damaged = {};
@@ -643,9 +654,40 @@ class App final : public InputHandler {
     }
   }
 
+  void fade_roll(int target, int duration_ms, uint64_t now) {
+    if (roll_start_ms == 0) roll_start_ms = now;
+    roll_target = target;
+    roll_fade_from = ui.roll_level;
+    roll_fade_start_ms = now;
+    roll_fade_ms = duration_ms;
+  }
+
+  /* Whether the roll is fading, which changes every frame, unlike its steps */
+  bool step_roll(uint64_t now) {
+    if (roll_start_ms == 0) return false;
+
+    int level = roll_target;
+    uint64_t elapsed = now - roll_fade_start_ms;
+    if (elapsed < (uint64_t)roll_fade_ms) {
+      level = roll_fade_from + (roll_target - roll_fade_from) * (int)elapsed / roll_fade_ms;
+    }
+    int step = (int)((now - roll_start_ms) / ROLL_STEP_MS % ROLL_STEPS);
+    if (level != ui.roll_level || step != ui.roll_step) dirty = true;
+    ui.roll_level = level;
+    ui.roll_step = step;
+
+    bool fading = elapsed < (uint64_t)roll_fade_ms;
+    if (!fading && roll_target == 0) roll_start_ms = 0;
+    return fading;
+  }
+
   bool step_animations(uint64_t now) {
-    bool animating = false;
     ui.now_ms = now;
+
+    /* The bars roll from the password's submission until the desktop takes over */
+    int target = ui.phase == PHASE_PROGRESS ? ROLL_LEVEL_MAX : 0;
+    if (target != roll_target) fade_roll(target, ROLL_FADE_MS, now);
+    bool animating = step_roll(now);
 
     if (ui.layout_flash_start_ms > 0) {
       if (now - ui.layout_flash_start_ms >= 450) {
@@ -665,6 +707,36 @@ class App final : public InputHandler {
     }
 
     return animating;
+  }
+
+  /* Puts the wordmark at rest, as the desktop's startup cover draws it, before the last frames
+   * are left on screen for it */
+  void settle_roll() {
+    if (roll_start_ms == 0) return;
+
+    uint64_t start = now_ms();
+    fade_roll(0, ROLL_SETTLE_MS, start);
+
+    std::vector<pollfd> pfds;
+    for (uint64_t now = start; now - start < ROLL_SETTLE_LIMIT_MS; now = now_ms()) {
+      step_roll(now);
+      damage();
+      if (roll_start_ms == 0 && display->idle()) return;
+
+      const auto &backend_fds = display->poll_fds();
+      pfds.clear();
+      for (const auto &bfd : backend_fds) pfds.push_back({ .fd = bfd->fd, .events = POLLIN, .revents = 0 });
+      if (poll(pfds.data(), (nfds_t)pfds.size(), 8) < 0 && errno != EINTR) return;
+      for (size_t i = 0; i < backend_fds.size(); i++) {
+        if ((pfds[i].revents & POLLIN) && backend_fds[i]->onSignal) backend_fds[i]->onSignal();
+        if (display->poll_fds_stale()) break;
+      }
+
+      if (display->lost_last_display()) {
+        device_lost = true;
+        return;
+      }
+    }
   }
 
   /* Handles the signals that came: whether one asks to stop */
@@ -726,6 +798,7 @@ static int run_preview(int argc, char **argv) {
   const char *msg = "";
   const char *colors_path = NULL;
   bool revealed = false, failed = false, cursor = false, flash = false;
+  int roll_ms = -1;
 
   for (int i = 2; i < argc; i++) {
     if (strcmp(argv[i], "--phase") == 0 && i + 1 < argc) phase_str = argv[++i];
@@ -739,6 +812,7 @@ static int run_preview(int argc, char **argv) {
     else if (strcmp(argv[i], "--message") == 0 && i + 1 < argc) msg = argv[++i];
     else if (strcmp(argv[i], "--colors") == 0 && i + 1 < argc) colors_path = argv[++i];
     else if (strcmp(argv[i], "--progress") == 0 && i + 1 < argc) i++;
+    else if (strcmp(argv[i], "--roll") == 0 && i + 1 < argc) roll_ms = atoi(argv[++i]);
     else if (strcmp(argv[i], "--revealed") == 0) revealed = true;
     else if (strcmp(argv[i], "--failed") == 0) failed = true;
     else if (strcmp(argv[i], "--cursor") == 0) cursor = true;
@@ -764,6 +838,10 @@ static int run_preview(int argc, char **argv) {
   snprintf(ui.message, sizeof(ui.message), "%s", msg);
   ui.now_ms = 1000;
   if (flash) ui.layout_flash_start_ms = 900;
+  if (roll_ms >= 0) {
+    ui.roll_step = roll_ms / ROLL_STEP_MS % ROLL_STEPS;
+    ui.roll_level = std::min(roll_ms, ROLL_FADE_MS) * ROLL_LEVEL_MAX / ROLL_FADE_MS;
+  }
   if (cursor) {
     ui.pointer_visible = true;
     ui.pointer_x = (double)w / scale * 0.5 + 115.0;
@@ -866,7 +944,7 @@ int App::run() {
 
     int timeout_ms = -1;
     if (animating) {
-      timeout_ms = 16; /* ~60 fps while layout switch flash animates */
+      timeout_ms = 16; /* ~60 fps while the layout switch flashes or the roll fades */
     }
     uint64_t next_deadline = 0;
     uint64_t rep = input ? input->next_repeat_ms() : 0;
@@ -876,6 +954,10 @@ int App::run() {
     }
     if (ui.pointer_hide_ms > 0 && (next_deadline == 0 || ui.pointer_hide_ms < next_deadline)) {
       next_deadline = ui.pointer_hide_ms;
+    }
+    if (roll_start_ms > 0) {
+      uint64_t step = now + ROLL_STEP_MS - (now - roll_start_ms) % ROLL_STEP_MS;
+      if (next_deadline == 0 || step < next_deadline) next_deadline = step;
     }
     if (next_deadline > 0) {
       int delta = next_deadline > now ? (int)(next_deadline - now) : 0;
@@ -954,6 +1036,7 @@ int App::run() {
   bool adopting = (run_dirfd >= 0)
     ? (faccessat(run_dirfd, ADOPT_FILE, F_OK, 0) == 0)
     : (access(SPLASH_ADOPT_PATH, F_OK) == 0);
+  if (adopting && ready_written && !dismissed && !device_lost && !init_failed) settle_roll();
   bool restore_vt = dismissed || device_lost || init_failed ||
                     !ready_written || !adopting || display->any_revealed();
   if (!restore_vt) {
