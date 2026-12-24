@@ -6,8 +6,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/stat.h>
+
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include <png.h>
 
 /* Exact 81x19 pixel grid of the Omarchy wordmark from default/splash/ui/Logo.qml */
 static const char *const LOGO_GRID[19] = {
@@ -32,10 +35,25 @@ static const char *const LOGO_GRID[19] = {
   ".......................................###...#..................................."
 };
 
+/* Straight-alpha ARGB, as a little-endian word */
+typedef struct {
+  uint32_t *px;
+  int w, h;
+} Image;
+
+/* A picture scaled for one output. A background is composed whole, on its color. */
+#define SCALED_MAX 4
+typedef struct {
+  Image img;
+  uint32_t key;
+} Scaled;
+
 struct Renderer {
   FT_Library ft;
   FT_Face face;
   bool has_font;
+  Image background, logo;
+  Scaled background_for[SCALED_MAX], logo_for[SCALED_MAX];
 };
 
 static inline double clampd(double v, double lo, double hi) {
@@ -198,6 +216,22 @@ static double sdf_rrect(double px, double py, double x, double y, double w, doub
   return hypot(ox, oy) + inside - r;
 }
 
+static void fill_rrect_alpha(Canvas *cv, double x, double y, double w, double h, double r, Color c, double alpha) {
+  int x0 = (int)floor(x - 1.0), y0 = (int)floor(y - 1.0);
+  int x1 = (int)ceil(x + w + 1.0), y1 = (int)ceil(y + h + 1.0);
+  if (x0 < cv->clip_x0) x0 = cv->clip_x0;
+  if (y0 < cv->clip_y0) y0 = cv->clip_y0;
+  if (x1 > cv->clip_x1) x1 = cv->clip_x1;
+  if (y1 > cv->clip_y1) y1 = cv->clip_y1;
+  for (int py = y0; py < y1; py++) {
+    for (int px = x0; px < x1; px++) {
+      double d = sdf_rrect(px + 0.5, py + 0.5, x, y, w, h, r);
+      double cov = clampd(0.5 - d, 0.0, 1.0);
+      if (cov > 0.0) blend_pixel(cv, px, py, c, cov * alpha);
+    }
+  }
+}
+
 static void fill_rrect(Canvas *cv, double x, double y, double w, double h, double r, Color c) {
   int x0 = (int)floor(x - 1.0), y0 = (int)floor(y - 1.0);
   int x1 = (int)ceil(x + w + 1.0), y1 = (int)ceil(y + h + 1.0);
@@ -309,11 +343,16 @@ static int logo_band(int row) {
  * back in at the top, and roll_level fades between that and the bars at rest. */
 static void draw_logo(Canvas *cv, double x, double y, double w, double h, const SplashState *state) {
   Color bands[5];
-  logo_bands(state->colors.accent, bands);
+  Color base = state->style.logo_color.set ? state->style.logo_color.color : state->colors.accent;
+  logo_bands(base, bands);
+  if (state->style.logo_flat) {
+    for (int i = 0; i < 5; i++) bands[i] = base;
+  }
+  int level = state->style.logo_roll ? state->roll_level : 0;
 
   for (int row = 0; row < 19; row++) {
     Color rolled = bands[logo_band((row + ROLL_STEPS - state->roll_step) % ROLL_STEPS)];
-    Color col = blend_color(bands[logo_band(row)], rolled, (double)state->roll_level / ROLL_LEVEL_MAX);
+    Color col = blend_color(bands[logo_band(row)], rolled, (double)level / ROLL_LEVEL_MAX);
 
     double ry0 = y + h * row / 19.0;
     double ry1 = y + h * (row + 1) / 19.0;
@@ -583,7 +622,256 @@ void renderer_destroy(Renderer *r) {
   if (!r) return;
   if (r->has_font) FT_Done_Face(r->face);
   if (r->ft) FT_Done_FreeType(r->ft);
+  free(r->background.px);
+  free(r->logo.px);
+  for (int i = 0; i < SCALED_MAX; i++) {
+    free(r->background_for[i].img.px);
+    free(r->logo_for[i].img.px);
+  }
   free(r);
+}
+
+/* Pictures. They come from the image the hook built, as root, from files it checked with this
+ * same decoder, and still any that fails here is left out and that part draws as stock. */
+static bool image_load(Image *out, const char *dir, const char *name, char *err, size_t err_len) {
+  char path[512];
+  struct stat st;
+  png_image png;
+  memset(&png, 0, sizeof(png));
+  png.version = PNG_IMAGE_VERSION;
+  const char *why = "cannot be read";
+
+  if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) goto fail;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) goto fail;
+  if (st.st_size > SPLASH_IMAGE_MAX_BYTES) {
+    why = "is larger than 32 MiB";
+    goto fail;
+  }
+  if (!png_image_begin_read_from_file(&png, path)) {
+    why = "is not a PNG";
+    goto fail;
+  }
+  if (png.width < 1 || png.height < 1 || png.width > SPLASH_IMAGE_MAX_SIDE || png.height > SPLASH_IMAGE_MAX_SIDE ||
+      (uint64_t)png.width * png.height > SPLASH_IMAGE_MAX_PIXELS) {
+    why = "is larger than 8192 pixels a side or 40 megapixels";
+    goto fail;
+  }
+  png.format = PNG_FORMAT_BGRA;
+  uint32_t *px = malloc((size_t)png.width * png.height * 4);
+  if (!px) goto fail;
+  if (!png_image_finish_read(&png, NULL, px, 0, NULL)) {
+    free(px);
+    why = "is not a PNG";
+    goto fail;
+  }
+  free(out->px);
+  *out = (Image){ px, (int)png.width, (int)png.height };
+  return true;
+
+fail:
+  png_image_free(&png);
+  if (err && err_len && !err[0]) snprintf(err, err_len, "%s/%s %s", dir, name, why);
+  return false;
+}
+
+bool renderer_load_style(Renderer *r, SplashStyle *style, const char *dir, char *err, size_t err_len) {
+  bool ok = true;
+  if (err && err_len) err[0] = '\0';
+  if (style->background_image[0] && !image_load(&r->background, dir, style->background_image, err, err_len)) {
+    style->background_image[0] = '\0';
+    ok = false;
+  }
+  if (style->logo == LOGO_IMAGE && !image_load(&r->logo, dir, style->logo_image, err, err_len)) {
+    style->logo = LOGO_WORDMARK;
+    ok = false;
+  }
+  return ok;
+}
+
+/* The source rectangle (sx, sy, sw, sh) of src, into the dw by dh at (dx, dy) of dst: averaged
+ * where it shrinks, interpolated where it grows. Alpha is weighed in, so edges keep their color. */
+static void image_scale(const Image *src, double sx, double sy, double sw, double sh,
+                        Image *dst, int dx, int dy, int dw, int dh) {
+  double step_x = sw / dw, step_y = sh / dh;
+  for (int y = 0; y < dh; y++) {
+    if (dy + y < 0 || dy + y >= dst->h) continue;
+    double fy0 = sy + y * step_y, fy1 = fy0 + step_y;
+    for (int x = 0; x < dw; x++) {
+      if (dx + x < 0 || dx + x >= dst->w) continue;
+      double fx0 = sx + x * step_x, fx1 = fx0 + step_x;
+      double a = 0, rr = 0, gg = 0, bb = 0, n = 0;
+      if (step_x <= 1.0 && step_y <= 1.0) {
+        double cx = clampd((fx0 + fx1) * 0.5 - 0.5, 0.0, src->w - 1.0);
+        double cy = clampd((fy0 + fy1) * 0.5 - 0.5, 0.0, src->h - 1.0);
+        int ix = (int)cx, iy = (int)cy;
+        int jx = ix + 1 < src->w ? ix + 1 : ix, jy = iy + 1 < src->h ? iy + 1 : iy;
+        double tx = cx - ix, ty = cy - iy;
+        const int xs[4] = { ix, jx, ix, jx }, ys[4] = { iy, iy, jy, jy };
+        const double ws[4] = { (1 - tx) * (1 - ty), tx * (1 - ty), (1 - tx) * ty, tx * ty };
+        for (int k = 0; k < 4; k++) {
+          uint32_t p = src->px[(size_t)ys[k] * src->w + xs[k]];
+          double pa = (p >> 24) * ws[k];
+          a += pa;
+          rr += ((p >> 16) & 0xff) * pa;
+          gg += ((p >> 8) & 0xff) * pa;
+          bb += (p & 0xff) * pa;
+        }
+        n = 1;
+      } else {
+        int x0 = (int)floor(fx0), x1 = (int)ceil(fx1), y0 = (int)floor(fy0), y1 = (int)ceil(fy1);
+        if (x0 < 0) x0 = 0;
+        if (y0 < 0) y0 = 0;
+        if (x1 > src->w) x1 = src->w;
+        if (y1 > src->h) y1 = src->h;
+        if (x1 <= x0) x1 = x0 + 1 <= src->w ? x0 + 1 : (x0 = src->w - 1, src->w);
+        if (y1 <= y0) y1 = y0 + 1 <= src->h ? y0 + 1 : (y0 = src->h - 1, src->h);
+        for (int py = y0; py < y1; py++) {
+          const uint32_t *row = src->px + (size_t)py * src->w;
+          for (int px = x0; px < x1; px++) {
+            uint32_t p = row[px];
+            double pa = p >> 24;
+            a += pa;
+            rr += ((p >> 16) & 0xff) * pa;
+            gg += ((p >> 8) & 0xff) * pa;
+            bb += (p & 0xff) * pa;
+          }
+        }
+        n = (double)(x1 - x0) * (y1 - y0);
+      }
+      uint32_t out = 0;
+      if (a > 0.0) {
+        out = ((uint32_t)lround(clampd(a / n, 0.0, 255.0)) << 24) |
+              ((uint32_t)lround(clampd(rr / a, 0.0, 255.0)) << 16) |
+              ((uint32_t)lround(clampd(gg / a, 0.0, 255.0)) << 8) |
+              (uint32_t)lround(clampd(bb / a, 0.0, 255.0));
+      }
+      dst->px[(size_t)(dy + y) * dst->w + dx + x] = out;
+    }
+  }
+}
+
+static Scaled *scaled_slot(Scaled cache[SCALED_MAX], uint32_t key, int w, int h, bool *fresh) {
+  *fresh = false;
+  for (int i = 0; i < SCALED_MAX; i++) {
+    if (cache[i].img.px && cache[i].key == key && cache[i].img.w == w && cache[i].img.h == h) return &cache[i];
+  }
+  Scaled *slot = &cache[0];
+  for (int i = 0; i < SCALED_MAX; i++) {
+    if (!cache[i].img.px) {
+      slot = &cache[i];
+      break;
+    }
+  }
+  uint32_t *px = malloc((size_t)w * h * 4);
+  if (!px) return NULL;
+  free(slot->img.px);
+  slot->img = (Image){ px, w, h };
+  slot->key = key;
+  *fresh = true;
+  return slot;
+}
+
+/* The background of a width by height output: the picture, fitted, on the background color */
+static const Image *background_for(Renderer *r, int width, int height, const SplashState *state) {
+  if (!r->background.px || width < 1 || height < 1) return NULL;
+  const SplashStyle *st = &state->style;
+  uint32_t solid = pack_xrgb(state->colors.background);
+  bool fresh;
+  Scaled *slot = scaled_slot(r->background_for, solid, width, height, &fresh);
+  if (!slot) return NULL;
+  if (!fresh) return &slot->img;
+
+  Image *dst = &slot->img;
+  const Image *src = &r->background;
+  size_t count = (size_t)width * height;
+  for (size_t i = 0; i < count; i++) dst->px[i] = 0;
+
+  double sx = 0, sy = 0, sw = src->w, sh = src->h;
+  int dx = 0, dy = 0, dw = width, dh = height;
+  switch (st->background_fit) {
+  case FIT_COVER:
+    if (sw * height > sh * width) {
+      sw = sh * width / height;
+      sx = (src->w - sw) * 0.5;
+    } else {
+      sh = sw * height / width;
+      sy = (src->h - sh) * 0.5;
+    }
+    break;
+  case FIT_CONTAIN:
+    if (sw * height > sh * width) dh = (int)lround(width * sh / sw);
+    else dw = (int)lround(height * sw / sh);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    dx = (width - dw) / 2;
+    dy = (height - dh) / 2;
+    break;
+  case FIT_CENTER:
+    dw = src->w;
+    dh = src->h;
+    dx = (width - dw) / 2;
+    dy = (height - dh) / 2;
+    break;
+  case FIT_STRETCH:
+    break;
+  }
+  image_scale(src, sx, sy, sw, sh, dst, dx, dy, dw, dh);
+
+  Color base = state->colors.background;
+  for (size_t i = 0; i < count; i++) {
+    uint32_t p = dst->px[i];
+    Color c = { (uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p };
+    c = blend_color(base, c, (p >> 24) / 255.0 * (1.0 - st->background_dim));
+    dst->px[i] = pack_xrgb(c);
+  }
+  return &slot->img;
+}
+
+static void draw_image(Canvas *cv, const Image *img, int x, int y, const Color *tint) {
+  for (int row = 0; row < img->h; row++) {
+    int py = y + row;
+    if (py < cv->clip_y0 || py >= cv->clip_y1) continue;
+    for (int col = 0; col < img->w; col++) {
+      uint32_t p = img->px[(size_t)row * img->w + col];
+      if (!(p >> 24)) continue;
+      Color c = tint ? *tint : (Color){ (uint8_t)(p >> 16), (uint8_t)(p >> 8), (uint8_t)p };
+      blend_pixel(cv, x + col, py, c, (p >> 24) / 255.0);
+    }
+  }
+}
+
+static void draw_logo_image(Renderer *r, Canvas *cv, double x, double y, double w, double h,
+                            const SplashState *state) {
+  int iw = (int)lround(w), ih = (int)lround(h);
+  if (iw < 1 || ih < 1) return;
+  bool fresh;
+  Scaled *slot = scaled_slot(r->logo_for, 0, iw, ih, &fresh);
+  if (!slot) return;
+  if (fresh) image_scale(&r->logo, 0, 0, r->logo.w, r->logo.h, &slot->img, 0, 0, iw, ih);
+  const SplashStyle *st = &state->style;
+  Color tint = st->logo_color.set ? st->logo_color.color : state->colors.accent;
+  draw_image(cv, &slot->img, (int)lround(x), (int)lround(y), st->logo_flat || st->logo_color.set ? &tint : NULL);
+}
+
+/* The lock (eye false) or the eye, through its coverage: over a picture or a see-through field
+ * the cutouts of draw_lock and draw_eye have no one color to paint, so here they cut. */
+static void draw_icon_cut(Canvas *cv, bool eye, double x, double y, double w, double h, Color color, bool crossed) {
+  int margin = (int)ceil(h * 0.2) + 2;
+  int x0 = (int)floor(x) - margin, y0 = (int)floor(y) - margin;
+  int bw = (int)ceil(w) + 2 * margin + 1, bh = (int)ceil(h) + 2 * margin + 1;
+  uint32_t *buf = calloc((size_t)bw * bh, sizeof(uint32_t));
+  if (!buf) return;
+  Canvas mask = { .px = buf, .w = bw, .h = bh, .stride = bw, .clip_x0 = 0, .clip_y0 = 0, .clip_x1 = bw, .clip_y1 = bh };
+  Color ink = { 255, 255, 255 }, cut = { 0, 0, 0 };
+  if (eye) draw_eye(&mask, x - x0, y - y0, h, ink, cut, crossed);
+  else draw_lock(&mask, x - x0, y - y0, h, ink, cut);
+  for (int row = 0; row < bh; row++) {
+    for (int col = 0; col < bw; col++) {
+      uint32_t v = buf[row * bw + col] & 0xff;
+      if (v) blend_pixel(cv, x0 + col, y0 + row, color, v / 255.0);
+    }
+  }
+  free(buf);
 }
 
 /* Where the scene's parts are on one output, in logical pixels */
@@ -605,17 +893,37 @@ static Layout scene_layout(Renderer *r, int width, int height, int scale, const 
   L.lw = width / L.s;
   L.lh = height / L.s;
 
-  L.logo_w = fmin(810.0, L.lw - 80.0);
+  const SplashStyle *st = &state->style;
+  L.logo_w = fmin(st->logo_width > 0.0 ? st->logo_width : 810.0, L.lw - 80.0);
   if (L.logo_w < 81.0) L.logo_w = 81.0;
+  if (st->logo_width > 0.0) {
+    /* A whole number of pixels to each cell of the wordmark's grid, or its rows show seams */
+    double cell = floor(L.logo_w * L.s / 81.0);
+    L.logo_w = fmax(cell, 1.0) * 81.0 / L.s;
+  }
   L.logo_h = L.logo_w * 19.0 / 81.0;
+  if (st->logo == LOGO_IMAGE && r->logo.px) {
+    /* A picture keeps its shape, within the stock width and half the height */
+    L.logo_h = L.logo_w * r->logo.h / r->logo.w;
+    if (L.logo_h > L.lh * 0.5) {
+      L.logo_h = L.lh * 0.5;
+      L.logo_w = L.logo_h * r->logo.w / r->logo.h;
+    }
+  } else if (st->logo == LOGO_NONE) {
+    L.logo_w = L.logo_h = 0.0;
+  }
   L.logo_x = (L.lw - L.logo_w) * 0.5;
-  L.logo_y = (L.lh - L.logo_h) * 0.5;
+  L.logo_y = (L.lh - L.logo_h) * 0.5 + st->logo_offset;
+  if (st->logo_width > 0.0 || st->logo != LOGO_WORDMARK) {
+    L.logo_x = round(L.logo_x * L.s) / L.s;
+    L.logo_y = round(L.logo_y * L.s) / L.s;
+  }
 
   /* Password field coordinates (shared with the message) */
-  L.field_w = 286.0;
-  L.field_h = 48.0;
+  L.field_w = fmin(st->field_width, fmax(160.0, L.lw - 160.0));
+  L.field_h = st->field_height;
   L.field_x = (L.lw - L.field_w) * 0.5;
-  L.field_y = L.logo_y + L.logo_h + 40.0;
+  L.field_y = L.logo_y + L.logo_h + st->field_gap;
 
   L.label_px = (int)lround(16.0 * L.s);
   L.label_w = state->layout_count > 1
@@ -646,9 +954,15 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   };
 
   /* Clear to background */
+  const SplashStyle *st = &state->style;
+  const Image *picture = background_for(r, width, height, state);
   uint32_t bg_packed = pack_xrgb(state->colors.background);
   for (int y = clip->y0; y < clip->y1; y++) {
     uint32_t *row = pixels + y * stride_px;
+    if (picture) {
+      memcpy(row + clip->x0, picture->px + (size_t)y * width + clip->x0, (size_t)(clip->x1 - clip->x0) * 4);
+      continue;
+    }
     for (int x = clip->x0; x < clip->x1; x++) row[x] = bg_packed;
   }
 
@@ -658,34 +972,64 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
+  if (st->logo == LOGO_IMAGE && r->logo.px) {
+    draw_logo_image(r, &cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
+  } else if (st->logo != LOGO_NONE) {
+    draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
+  }
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
   if (out_layout_rect) *out_layout_rect = (Rect){ 0, 0, 0, 0 };
 
   if (state->phase == PHASE_PASSWORD) {
     Color field_col = state->password_failed ? state->colors.error : state->colors.foreground;
-    Color field_bg = blend_color(state->colors.background, (Color){ 0, 0, 0 }, 0.05);
+    Color border_col = state->password_failed || !st->field_border_color.set ? field_col : st->field_border_color.color;
+    Color text_col = st->field_text_color.set ? st->field_text_color.color : state->colors.foreground;
+    Color field_bg = st->field_fill.set ? st->field_fill.color
+                                        : blend_color(state->colors.background, (Color){ 0, 0, 0 }, 0.05);
+    /* What lies under the icons is one color only on the stock background, under a solid field */
+    bool cut_icons = picture || st->field_fill_opacity < 1.0;
 
     /* Lock icon */
     double lock_h = field_h * 0.8;
     double lock_w = lock_h * 84.0 / 96.0;
     double lock_x = field_x - 15.0 - lock_w;
     double lock_y = field_y + (field_h - lock_h) * 0.5;
-    draw_lock(&cv, lock_x * s, lock_y * s, lock_h * s, field_col, state->colors.background);
+    if (st->lock_icon && cut_icons) {
+      draw_icon_cut(&cv, false, lock_x * s, lock_y * s, lock_w * s, lock_h * s, field_col, false);
+    } else if (st->lock_icon) {
+      draw_lock(&cv, lock_x * s, lock_y * s, lock_h * s, field_col, state->colors.background);
+    }
 
-    /* Field fill + 2px border */
-    fill_rect(&cv, field_x * s, field_y * s, field_w * s, field_h * s, field_bg, 1.0);
-    stroke_rrect_inside(&cv, field_x * s, field_y * s, field_w * s, field_h * s, 0.0, 2.0 * s, field_col);
+    /* Field fill + border */
+    double radius = fmin(st->field_radius, field_h * 0.5);
+    if (radius > 0.0 || st->field_fill_opacity < 1.0) {
+      fill_rrect_alpha(&cv, field_x * s, field_y * s, field_w * s, field_h * s, radius * s, field_bg,
+                       st->field_fill_opacity);
+    } else {
+      fill_rect(&cv, field_x * s, field_y * s, field_w * s, field_h * s, field_bg, 1.0);
+    }
+    if (st->field_border > 0.0) {
+      stroke_rrect_inside(&cv, field_x * s, field_y * s, field_w * s, field_h * s, radius * s,
+                          st->field_border * s, border_col);
+    }
 
     /* Eye icon */
     double eye_h = 14.0;
     double eye_w = eye_h * 96.0 / 64.0;
     double eye_x = field_x + field_w - 16.0 - eye_w;
     double eye_y = field_y + (field_h - eye_h) * 0.5;
-    draw_eye(&cv, eye_x * s, eye_y * s, eye_h * s, field_col, field_bg, !state->password_revealed);
-    if (out_eye_rect) {
-      *out_eye_rect = (Rect){ eye_x - 8.0, eye_y - 8.0, eye_w + 16.0, eye_h + 16.0 };
+    if (!st->eye_icon) {
+      eye_w = -8.0; /* the password takes its room */
+    } else {
+      if (cut_icons) {
+        draw_icon_cut(&cv, true, eye_x * s, eye_y * s, eye_w * s, eye_h * s, field_col, !state->password_revealed);
+      } else {
+        draw_eye(&cv, eye_x * s, eye_y * s, eye_h * s, field_col, field_bg, !state->password_revealed);
+      }
+      if (out_eye_rect) {
+        *out_eye_rect = (Rect){ eye_x - 8.0, eye_y - 8.0, eye_w + 16.0, eye_h + 16.0 };
+      }
     }
 
     double content_end = field_w - 16.0 - eye_w - 8.0;
@@ -704,8 +1048,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
       double tw = measure_text_px(r, state->password, font_px);
       double box_w = (content_end - 18.0) * s;
       double tx = (field_x + 18.0) * s + fmin(0.0, box_w - tw);
-      draw_text_px(r, &tcv, state->password, font_px, tx, (field_y + field_h * 0.5) * s,
-                   state->colors.foreground);
+      draw_text_px(r, &tcv, state->password, font_px, tx, (field_y + field_h * 0.5) * s, text_col);
     } else {
       int max_dots = (int)floor((content_end - 27.0) / 12.0) + 1;
       if (max_dots < 0) max_dots = 0;
@@ -714,7 +1057,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
       for (int i = 0; i < n; i++) {
         double cx = (field_x + 20.0 + i * 12.0 + 3.5) * s;
         double cy = (field_y + field_h * 0.5) * s;
-        fill_circle(&cv, cx, cy, 3.5 * s, state->colors.foreground);
+        fill_circle(&cv, cx, cy, 3.5 * s, text_col);
       }
     }
 
@@ -765,7 +1108,8 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
     }
     double mx = (width - tw) * 0.5;
     double my = L.message_y * s;
-    draw_text_px(r, &cv, buf, font_px, mx, my, state->colors.foreground);
+    draw_text_px(r, &cv, buf, font_px, mx, my,
+                 st->message_color.set ? st->message_color.color : state->colors.foreground);
   }
 
   /* Pointer cursor */

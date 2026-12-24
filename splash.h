@@ -41,6 +41,46 @@ typedef struct {
   Color error;
 } SplashColors;
 
+/* A color the style may leave to the theme */
+typedef struct {
+  bool set;
+  Color color;
+} OptColor;
+
+/* The style, and the pictures it names, in the image */
+#define SPLASH_STYLE_DIR "/usr/lib/omarchy-splash/style"
+#define SPLASH_STYLE_NAME_MAX 64
+#define SPLASH_STYLE_MAX_BYTES 4096
+/* The largest picture the splash decodes */
+#define SPLASH_IMAGE_MAX_SIDE 8192
+#define SPLASH_IMAGE_MAX_PIXELS (40u * 1000u * 1000u)
+#define SPLASH_IMAGE_MAX_BYTES (32L * 1024L * 1024L)
+
+typedef enum { LOGO_WORDMARK = 0, LOGO_IMAGE, LOGO_NONE } LogoKind;
+typedef enum { FIT_COVER = 0, FIT_CONTAIN, FIT_STRETCH, FIT_CENTER } ImageFit;
+
+/* Lengths are logical pixels. See README.md for the keys of style.conf. */
+typedef struct {
+  char background_image[SPLASH_STYLE_NAME_MAX];
+  ImageFit background_fit;
+  double background_dim; /* 0 to 1, toward the background color */
+
+  LogoKind logo;
+  char logo_image[SPLASH_STYLE_NAME_MAX];
+  bool logo_flat;       /* one color: no bands, and a picture is only its alpha */
+  OptColor logo_color;  /* in place of the accent */
+  double logo_width;    /* 0 for the stock width */
+  double logo_offset;   /* down from the center */
+  bool logo_roll;
+
+  double field_width, field_height, field_radius, field_border, field_gap;
+  double field_fill_opacity;
+  OptColor field_fill, field_border_color, field_text_color;
+  bool lock_icon, eye_icon;
+
+  OptColor message_color;
+} SplashStyle;
+
 typedef struct {
   double x, y, w, h;
 } Rect;
@@ -53,6 +93,7 @@ typedef struct {
 typedef struct {
   SplashPhase phase;
   SplashColors colors;
+  SplashStyle style;
 
   /* Password field state */
   char password[MAX_PASSWORD_BYTES];
@@ -95,9 +136,17 @@ Color color_from_hex(const char *hex, Color fallback);
 void splash_colors_defaults(SplashColors *c);
 void splash_colors_load(SplashColors *c, const char *path);
 
+/* Style: false, with the stock style in s and the reason in err, for a file it does not understand.
+ * A missing file is the stock style. */
+void splash_style_defaults(SplashStyle *s);
+bool splash_style_load(SplashStyle *s, const char *dir, char *err, size_t err_len);
+
 /* Renderer */
 typedef struct Renderer Renderer;
 Renderer *renderer_create(const char *font_path);
+/* Decodes the pictures the style names from dir. One that cannot be used is dropped from the style,
+ * which then draws that part as stock, and the result is false with the reason in err. */
+bool renderer_load_style(Renderer *r, SplashStyle *style, const char *dir, char *err, size_t err_len);
 void renderer_destroy(Renderer *r);
 /* Draws what lies in clip, or everything without one */
 void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,

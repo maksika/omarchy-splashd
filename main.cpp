@@ -797,6 +797,7 @@ static int run_preview(int argc, char **argv) {
   const char *variants = "";
   const char *msg = "";
   const char *colors_path = NULL;
+  const char *style_dir = NULL;
   bool revealed = false, failed = false, cursor = false, flash = false;
   int roll_ms = -1;
 
@@ -811,6 +812,7 @@ static int run_preview(int argc, char **argv) {
     else if (strcmp(argv[i], "--variants") == 0 && i + 1 < argc) variants = argv[++i];
     else if (strcmp(argv[i], "--message") == 0 && i + 1 < argc) msg = argv[++i];
     else if (strcmp(argv[i], "--colors") == 0 && i + 1 < argc) colors_path = argv[++i];
+    else if (strcmp(argv[i], "--style") == 0 && i + 1 < argc) style_dir = argv[++i];
     else if (strcmp(argv[i], "--progress") == 0 && i + 1 < argc) i++;
     else if (strcmp(argv[i], "--roll") == 0 && i + 1 < argc) roll_ms = atoi(argv[++i]);
     else if (strcmp(argv[i], "--revealed") == 0) revealed = true;
@@ -827,6 +829,11 @@ static int run_preview(int argc, char **argv) {
   SplashState ui;
   memset(&ui, 0, sizeof(ui));
   splash_colors_load(&ui.colors, colors_path);
+  char style_err[600];
+  if (!splash_style_load(&ui.style, style_dir, style_err, sizeof(style_err))) {
+    fprintf(stderr, "omarchy-splashd: %s\n", style_err);
+    return 1;
+  }
   parse_layouts(&ui, layouts, variants);
   if (strcmp(phase_str, "password") == 0) ui.phase = PHASE_PASSWORD;
   else if (strcmp(phase_str, "progress") == 0) ui.phase = PHASE_PROGRESS;
@@ -851,6 +858,11 @@ static int run_preview(int argc, char **argv) {
   Renderer *r = renderer_create(SPLASH_FONT_PATH);
   std::vector<uint32_t> buf((size_t)w * (size_t)h);
   if (!r) return 1;
+  if (style_dir && !renderer_load_style(r, &ui.style, style_dir, style_err, sizeof(style_err))) {
+    fprintf(stderr, "omarchy-splashd: %s\n", style_err);
+    renderer_destroy(r);
+    return 1;
+  }
 
   renderer_draw(r, buf.data(), w, h, w, scale, &ui, NULL, true, NULL, NULL);
   bool ok = renderer_write_ppm(out_path, buf.data(), w, h);
@@ -860,6 +872,7 @@ static int run_preview(int argc, char **argv) {
 
 int App::run() {
   splash_colors_load(&ui.colors, SPLASH_RUN_DIR "/colors");
+  splash_style_defaults(&ui.style);
   parse_layouts(&ui, getenv("OMARCHY_SPLASH_XKBLAYOUT"), getenv("OMARCHY_SPLASH_XKBVARIANT"));
 
   int forced_scale = 0;
@@ -882,6 +895,15 @@ int App::run() {
 
   /* Before the displays, whose first frames it draws */
   renderer = renderer_create(SPLASH_FONT_PATH);
+  /* The style after the colors, and never from the credential. Whatever of it cannot be used draws as
+   * stock, and OMARCHY_SPLASH_PLAIN (omarchy.splash.plain on the command line) skips it. */
+  if (renderer && !getenv("OMARCHY_SPLASH_PLAIN")) {
+    char style_err[600];
+    if (!splash_style_load(&ui.style, SPLASH_STYLE_DIR, style_err, sizeof(style_err)) ||
+        !renderer_load_style(renderer, &ui.style, SPLASH_STYLE_DIR, style_err, sizeof(style_err))) {
+      fprintf(stderr, "omarchy-splashd: %s\n", style_err);
+    }
+  }
   if (!renderer) {
     cleanup();
     return 1;
@@ -1057,7 +1079,26 @@ int App::run() {
   return 0;
 }
 
+/* For the initcpio hook: is this style, with its pictures, one the splash will draw? */
+static int validate_style(const char *dir) {
+  SplashState ui = {};
+  char err[600];
+  if (!splash_style_load(&ui.style, dir, err, sizeof(err))) {
+    fprintf(stderr, "omarchy-splashd: %s\n", err);
+    return 1;
+  }
+  Renderer *r = renderer_create(NULL);
+  if (!r) return 1;
+  bool ok = renderer_load_style(r, &ui.style, dir, err, sizeof(err));
+  if (!ok) fprintf(stderr, "omarchy-splashd: %s\n", err);
+  renderer_destroy(r);
+  return ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
+  if (argc == 3 && strcmp(argv[1], "--validate-style") == 0) {
+    return validate_style(argv[2]);
+  }
   if (argc >= 2 && strcmp(argv[1], "--render-preview") == 0) {
     return run_preview(argc, argv);
   }
