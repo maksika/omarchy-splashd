@@ -88,6 +88,7 @@ class Display {
 
   bool ready() const;         /* some display shows a frame */
   bool first_frames() const;  /* every display tried its first frame */
+  bool idle() const;          /* every lit display shows what it was last damaged to */
   bool init_failed() const;   /* no displays left, or all failed their first frame */
   bool any_revealed() const;  /* a displayed or queued frame may reveal the password */
   const Output *pointer_output() const { return pointer_target; }

@@ -19,6 +19,11 @@ extern "C" {
 #define MAX_PASSWORD_BYTES 1024
 #define MAX_MESSAGE_BYTES 512
 
+/* The wordmark's bars roll down its 19 rows, one a step */
+#define ROLL_STEPS 19
+#define ROLL_STEP_MS 70
+#define ROLL_LEVEL_MAX 256
+
 typedef enum {
   PHASE_SPLASH = 0,
   PHASE_PASSWORD = 1,
@@ -64,6 +69,10 @@ typedef struct {
   char layout_labels[MAX_LAYOUTS][32];
   uint64_t layout_flash_start_ms; /* 0 if inactive */
 
+  /* The wordmark's rolling bars, which play while the drive unlocks and boots */
+  int roll_step;  /* 0 to ROLL_STEPS - 1 */
+  int roll_level; /* 0 (the wordmark at rest) to ROLL_LEVEL_MAX */
+
   /* Boot hook message */
   char message[MAX_MESSAGE_BYTES];
 
@@ -95,9 +104,9 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
                    int stride_px, int scale, const SplashState *state, const Box *clip,
                    bool draw_cursor, Rect *out_eye_rect, Rect *out_layout_rect);
 
-/* What changes on an output between two states, as boxes in out: their count. At most the field, the
- * layout switcher before and after, the message, and the pointer before and after. */
-#define RENDERER_MAX_DAMAGE 6
+/* What changes on an output between two states, as boxes in out: their count. At most the wordmark, the
+ * field, the layout switcher before and after, the message, and the pointer before and after. */
+#define RENDERER_MAX_DAMAGE 7
 int renderer_damage(Renderer *r, int width, int height, int scale, bool draw_cursor,
                     const SplashState *before, const SplashState *after, Box out[RENDERER_MAX_DAMAGE]);
 bool renderer_write_ppm(const char *path, const uint32_t *pixels, int width, int height);

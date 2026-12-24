@@ -279,31 +279,41 @@ static void stroke_segment_round(Canvas *cv, double ax, double ay, double bx, do
   }
 }
 
-/* Draw Omarchy 5-band wordmark matching Logo.qml */
-static void draw_logo(Canvas *cv, double x, double y, double w, double h, Color accent) {
+/* The wordmark's five bands, shaded from one color as Logo.qml does */
+static void logo_bands(Color color, Color bands[5]) {
   double hh, ss, ll;
-  rgb_to_hsl(accent, &hh, &ss, &ll);
+  rgb_to_hsl(color, &hh, &ss, &ll);
   double mid = clampd(ll, 0.45, 0.72);
   double l0 = fmin(0.92, mid + (1.0 - mid) * 0.62);
   double l1 = fmin(0.84, mid + (1.0 - mid) * 0.30);
   double l3 = fmax(0.28, mid * 0.66);
   double l4 = fmax(0.18, mid * 0.38);
 
-  Color bands[5] = {
-    hsl_to_rgb(hh, ss, l0),
-    hsl_to_rgb(hh, ss, l1),
-    hsl_to_rgb(hh, ss, mid),
-    hsl_to_rgb(hh, ss * 0.65, l3),
-    hsl_to_rgb(hh, ss * 0.50, l4),
-  };
+  bands[0] = hsl_to_rgb(hh, ss, l0);
+  bands[1] = hsl_to_rgb(hh, ss, l1);
+  bands[2] = hsl_to_rgb(hh, ss, mid);
+  bands[3] = hsl_to_rgb(hh, ss * 0.65, l3);
+  bands[4] = hsl_to_rgb(hh, ss * 0.50, l4);
+}
+
+/* Which of the five bands a row of the 81x19 grid is in */
+static int logo_band(int row) {
+  if (row < 5) return 0;
+  if (row < 7) return 1;
+  if (row < 11) return 2;
+  if (row < 14) return 3;
+  return 4;
+}
+
+/* Draw Omarchy 5-band wordmark matching Logo.qml. Its bars roll down over it, a row a step, coming
+ * back in at the top, and roll_level fades between that and the bars at rest. */
+static void draw_logo(Canvas *cv, double x, double y, double w, double h, const SplashState *state) {
+  Color bands[5];
+  logo_bands(state->colors.accent, bands);
 
   for (int row = 0; row < 19; row++) {
-    int band = 4;
-    if (row < 5) band = 0;
-    else if (row < 7) band = 1;
-    else if (row < 11) band = 2;
-    else if (row < 14) band = 3;
-    Color col = bands[band];
+    Color rolled = bands[logo_band((row + ROLL_STEPS - state->roll_step) % ROLL_STEPS)];
+    Color col = blend_color(bands[logo_band(row)], rolled, (double)state->roll_level / ROLL_LEVEL_MAX);
 
     double ry0 = y + h * row / 19.0;
     double ry1 = y + h * (row + 1) / 19.0;
@@ -648,7 +658,7 @@ void renderer_draw(Renderer *r, uint32_t *pixels, int width, int height,
   double field_x = L.field_x, field_y = L.field_y, field_w = L.field_w, field_h = L.field_h;
 
   /* Logo */
-  draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state->colors.accent);
+  draw_logo(&cv, L.logo_x * s, L.logo_y * s, L.logo_w * s, L.logo_h * s, state);
 
   if (out_eye_rect) *out_eye_rect = (Rect){ 0, 0, 0, 0 };
   if (out_layout_rect) *out_layout_rect = (Rect){ 0, 0, 0, 0 };
@@ -777,6 +787,10 @@ static Box device_box(const Layout *L, int width, int height, double x, double y
   return b;
 }
 
+static Box logo_box(const Layout *L, int width, int height) {
+  return device_box(L, width, height, L->logo_x, L->logo_y, L->logo_w, L->logo_h);
+}
+
 /* The lock, the field and what's in it */
 static Box field_box(const Layout *L, int width, int height) {
   double lock_w = L->field_h * 0.8 * 84.0 / 96.0;
@@ -819,6 +833,11 @@ int renderer_damage(Renderer *r, int width, int height, int scale, bool draw_cur
   Layout La = scene_layout(r, width, height, scale, after);
   bool field_before = before->phase == PHASE_PASSWORD;
   bool field_after = after->phase == PHASE_PASSWORD;
+
+  if (before->roll_level != after->roll_level ||
+      (after->roll_level > 0 && before->roll_step != after->roll_step)) {
+    out[n++] = logo_box(&La, width, height);
+  }
 
   if (field_before != field_after ||
       (field_after && (before->password_failed != after->password_failed ||

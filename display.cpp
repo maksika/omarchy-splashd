@@ -323,6 +323,12 @@ bool Display::first_frames() const {
   return std::ranges::all_of(outputs, [](const auto &o) { return o->tried; });
 }
 
+bool Display::idle() const {
+  return std::ranges::all_of(outputs, [](const auto &o) {
+    return !o->lit || o->refused || (o->pending.empty() && !o->aq->pendingPageFlip());
+  });
+}
+
 bool Display::init_failed() const {
   return std::ranges::all_of(outputs, [](const auto &o) { return o->tried && !o->lit; });
 }
